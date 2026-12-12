@@ -1,6 +1,7 @@
 """HOME CSV line parsing for the Crystal Ball Arduino project."""
 
 from dataclasses import dataclass
+from enum import Enum
 import math
 
 
@@ -9,6 +10,36 @@ class SensorReading:
     temperature: float
     humidity: float
     light: float
+
+
+class DeviceEvent(Enum):
+    HOME = "HOME"
+    FORTUNE_SPINNING = "FORTUNE_SPINNING"
+    FORTUNE_RESULT = "FORTUNE_RESULT"
+    FORTUNE_DONE = "FORTUNE_DONE"
+    LIE = "LIE"
+    ADVICE = "ADVICE"
+
+
+def parse_device_event(line: str) -> DeviceEvent | None:
+    """Parse Arduino mode/fortune status messages; ignore unrelated lines."""
+    text = line.strip()
+    if ">" in text:
+        text = text.rsplit(">", 1)[-1].strip()
+    fields = [field.strip().upper() for field in text.split(",")]
+    if fields in (["MODE", "HOME"], ["STATE", "HOME"]):
+        return DeviceEvent.HOME
+    if fields in (["FORTUNE", "START"], ["STATE", "FORTUNE", "SPINNING"]):
+        return DeviceEvent.FORTUNE_SPINNING
+    if fields == ["FORTUNE", "DONE"]:
+        return DeviceEvent.FORTUNE_DONE
+    if fields == ["STATE", "FORTUNE", "RESULT"]:
+        return DeviceEvent.FORTUNE_RESULT
+    if fields in (["MODE", "LIE"], ["STATE", "LIE"]):
+        return DeviceEvent.LIE
+    if fields in (["MODE", "ADVICE"], ["STATE", "ADVICE"]):
+        return DeviceEvent.ADVICE
+    return None
 
 
 def parse_home_line(line: str) -> SensorReading | None:

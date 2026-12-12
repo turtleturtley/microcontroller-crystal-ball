@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import random
 import sys
+from queue import Empty, Queue
 from datetime import datetime
+from pathlib import Path
 
 import serial
 from serial.tools import list_ports
@@ -14,11 +18,14 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from protocol import parse_home_line
+from protocol import DeviceEvent, parse_device_event, parse_home_line
 
 
 DAY_THRESHOLD = 300  # Arduino GL5528 raw ADC reading: 0..1023
 BAUD_RATES = (9600, 19200, 38400, 57600, 115200)
+FORTUNE_FILE = Path(__file__).with_name("fortunes.json")
+with FORTUNE_FILE.open(encoding="utf-8") as fortune_file:
+    LOCAL_FORTUNES = tuple(json.load(fortune_file))
 
 
 class SerialReader(QThread):
@@ -31,13 +38,24 @@ class SerialReader(QThread):
         self.baud = baud
         self._stop_requested = False
         self._serial: serial.Serial | None = None
+        self._commands: Queue[str] = Queue()
+
+    def send_command(self, command: str):
+        self._commands.put(command)
 
     def run(self):
         try:
             # HOME firmware uses ordinary text UART. Adjust baud to match main.cpp.
             self._serial = serial.Serial(self.port_name, self.baud, timeout=0.25)
             self._serial.reset_input_buffer()
+            self._commands.put("CMD,STATE")
             while not self._stop_requested:
+                try:
+                    command = self._commands.get_nowait()
+                except Empty:
+                    command = ""
+                if command:
+                    self._serial.write((command + "\n").encode("ascii"))
                 raw = self._serial.readline()
                 if raw:
                     self.line_received.emit(raw.decode("utf-8", errors="replace").strip())
@@ -235,6 +253,7 @@ class CrystalBallWindow(QMainWindow):
         self.reader: SerialReader | None = None
         self.last_reading = None
         self.mode_buttons: list[QPushButton] = []
+        self._fortune_result: str | None = None
         self._build_ui()
         self._refresh_ports()
         self._clock = QTimer(self)
@@ -309,6 +328,12 @@ class CrystalBallWindow(QMainWindow):
         self.crystal_ball = CrystalBall()
         page.addWidget(self.crystal_ball, 1, Qt.AlignmentFlag.AlignCenter)
         page.addWidget(self.environment_label, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.fortune_panel = QLabel("")
+        self.fortune_panel.setObjectName("fortunePanel")
+        self.fortune_panel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.fortune_panel.setWordWrap(True)
+        self.fortune_panel.hide()
+        page.addWidget(self.fortune_panel)
         page.addStretch(1)
 
         mode_heading = QHBoxLayout()
@@ -375,6 +400,17 @@ class CrystalBallWindow(QMainWindow):
         self.connection_label.setText(f"연결 중 · {port}")
 
     def _handle_line(self, line: str):
+        event = parse_device_event(line)
+        if event is DeviceEvent.HOME:
+            self._show_home()
+        elif event is DeviceEvent.FORTUNE_SPINNING:
+            self._show_fortune_spinning()
+        elif event in (DeviceEvent.FORTUNE_DONE, DeviceEvent.FORTUNE_RESULT):
+            self._show_fortune_result()
+        elif event is DeviceEvent.LIE:
+            self._show_other_mode("거짓말탐지기")
+        elif event is DeviceEvent.ADVICE:
+            self._show_other_mode("결정사")
         reading = parse_home_line(line)
         if reading is None:
             return
@@ -399,7 +435,51 @@ class CrystalBallWindow(QMainWindow):
             self.setStyleSheet(_NIGHT_STYLE)
 
     def _select_mode(self, mode: str):
+        if mode == "운세":
+            if not self.reader or not self.reader.isRunning():
+                self.message_label.setText("운세를 시작하려면 먼저 아두이노에 연결해 주세요.")
+                return
+            self.reader.send_command("CMD,FORTUNE")
+            self.message_label.setText("수정구가 운세를 살펴보는 중입니다…")
+            return
+        if mode == "거짓말탐지기":
+            command = "CMD,LIE"
+        elif mode in ("해결사", "결정사"):
+            command = "CMD,ADVICE"
+            mode = "결정사"
+        else:
+            self.message_label.setText(f"{mode} 모드 선택됨 · 콘텐츠는 다음 단계에서 연결할 수 있어요.")
+            return
+        if not self.reader or not self.reader.isRunning():
+            self.message_label.setText("모드를 바꾸려면 먼저 아두이노에 연결해 주세요.")
+            return
+        self.reader.send_command(command)
+        self.message_label.setText(f"{mode} 모드로 전환 중입니다…")
+
+    def _show_other_mode(self, mode: str):
+        self._fortune_result = None
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
         self.message_label.setText(f"{mode} 모드 선택됨 · 콘텐츠는 다음 단계에서 연결할 수 있어요.")
+
+    def _show_fortune_spinning(self):
+        self._fortune_result = None
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("운세를 확인하고 있어요… 결과가 나올 때까지 잠시 기다려 주세요.")
+
+    def _show_fortune_result(self):
+        if self._fortune_result is None:
+            self._fortune_result = random.choice(LOCAL_FORTUNES)
+        self.fortune_panel.setText(f"오늘의 운세\n{self._fortune_result}\n\n※ 미리 준비된 문구 중 무작위로 고른 로컬 운세입니다.")
+        self.fortune_panel.show()
+        self.message_label.setText("운세 결과가 도착했습니다 ✨")
+
+    def _show_home(self):
+        self._fortune_result = None
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("HOME 모드로 돌아왔습니다.")
 
     def _update_clock(self):
         self.clock_label.setText(datetime.now().strftime("%H:%M:%S"))
@@ -428,6 +508,7 @@ QLabel#cardUnit { font-size: 14px; padding-bottom: 5px; }
 QLabel#sectionTitle { font-size: 19px; font-weight: 650; }
 QLabel#environment { font-size: 13px; font-weight: 600; padding: 4px 2px; }
 QLabel#message { padding: 10px 14px; border-radius: 12px; }
+QLabel#fortunePanel { padding: 18px 24px; border-radius: 18px; font-size: 18px; font-weight: 650; }
 QLabel#footer { font-size: 10px; letter-spacing: 1.6px; }
 QFrame#sensorCard { border-radius: 18px; }
 QComboBox, QPushButton { border-radius: 10px; padding: 7px 10px; }
@@ -447,6 +528,7 @@ QFrame#sensorCard { background: rgba(30, 32, 78, 95); border: 1px solid rgba(231
 QLabel#cardValue { color: #ffffff; }
 QLabel#clock { color: #ffffff; }
 QLabel#message { background: rgba(28, 27, 69, 100); color: #ffffff; border: 1px solid rgba(235,224,255,125); }
+QLabel#fortunePanel { background: rgba(99, 65, 153, 210); color: #ffffff; border: 1px solid rgba(232,215,255,230); }
 QLabel#environment { color: #ffffff; }
 QPushButton { background: rgba(255,255,255,30); color: #ffffff; border: 1px solid rgba(255,255,255,185); }
 QPushButton:hover { background: rgba(220,205,255,85); border: 2px solid #ffffff; }
@@ -465,6 +547,7 @@ QLabel#cardTitle, QLabel#cardUnit { color: rgba(255,255,255,240); }
 QFrame#sensorCard { background: rgba(255,255,255,60); border: 1px solid rgba(255,255,255,220); }
 QLabel#cardValue, QLabel#clock, QLabel#environment { color: #ffffff; }
 QLabel#message { background: rgba(255,255,255,62); color: #ffffff; border: 1px solid rgba(255,255,255,200); }
+QLabel#fortunePanel { background: rgba(103, 69, 162, 220); color: #ffffff; border: 1px solid rgba(255,255,255,230); }
 QPushButton { background: rgba(255,255,255,55); color: #ffffff; border: 1px solid rgba(255,255,255,220); }
 QPushButton:hover { background: rgba(255,255,255,105); border: 2px solid #ffffff; }
 QPushButton#modeButton { border-radius: 30px; font-size: 19px; font-weight: 650; padding: 14px; background: rgba(255,255,255,80); }
