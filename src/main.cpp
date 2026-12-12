@@ -1,16 +1,14 @@
-
 #include <Arduino.h>
-#include <avr/interrupt.h>
 #include <Adafruit_NeoPixel.h>
 #include <DHT.h>
 
 // ========================================
 // Crystal Ball Project
-// Arduino Uno - Component Test
+// Arduino Uno - HOME Mode
 // ========================================
 
 // ========================================
-// 1. INPUT
+// 1. INPUT PINS
 // ========================================
 
 // Switches
@@ -23,28 +21,26 @@ const int SWITCH_HOME_PIN = A2;
 const int DHT_PIN = 8;
 #define DHT_TYPE DHT22
 
-// Ultrasonic Sensor
-const int TRIG_PIN = 4;
-const int ECHO_PIN = 7;
-
 // Light Sensor
 const int LIGHT_SENSOR_PIN = A0;
 
-// Potentiometer
+// Other sensors (future use)
+const int TRIG_PIN = 4;
+const int ECHO_PIN = 7;
 const int POTENTIOMETER_PIN = A1;
 
 // ========================================
-// 2. OUTPUT
+// 2. OUTPUT PINS
 // ========================================
 
-// NeoPixel (WS2812B GRBW)
+// NeoPixel WS2812B GRBW
 const int NEOPIXEL_PIN = A4;
 const int NUM_PIXELS = 16;
 
 // Servo Motor
 const int SERVO_PIN = 11;
 
-// DC Motor Driver (TB6612FNG)
+// DC Motor Driver TB6612FNG
 const int MOTOR_PWMA_PIN = 5;
 const int MOTOR_AIN1_PIN = 3;
 const int MOTOR_AIN2_PIN = 6;
@@ -59,501 +55,226 @@ const int BUZZER_PIN = A3;
 
 DHT dht(DHT_PIN, DHT_TYPE);
 
-Adafruit_NeoPixel pixels(NUM_PIXELS, NEOPIXEL_PIN, NEO_GRBW + NEO_KHZ800);
+Adafruit_NeoPixel pixels(
+    NUM_PIXELS,
+    NEOPIXEL_PIN,
+    NEO_GRBW + NEO_KHZ800
+);
 
 // ========================================
-// 4. SERVO MOTOR - TIMER1
+// 4. HOME MODE SETTINGS
 // ========================================
 
-// 500us = 0 degree
-// 2400us = 180 degree
+// Sensor measurement intervals
+const unsigned long DHT_INTERVAL = 2000;
+const unsigned long LIGHT_INTERVAL = 200;
+const unsigned long SEND_INTERVAL = 1000;
 
-const unsigned int PULSE_MIN = 500;
-const unsigned int PULSE_MAX = 2400;
+// NeoPixel breathing interval
+const unsigned long BREATH_INTERVAL = 30;
+const unsigned long BREATH_PERIOD = 4000;
 
-volatile unsigned int pulse_ticks = PULSE_MIN * 2;
+// Purple color
+const int PURPLE_RED = 120;
+const int PURPLE_BLUE = 255;
 
-// Timer1 Compare Match A
-ISR(TIMER1_COMPA_vect) {
-
-  // Servo pulse START
-  PORTB |= (1 << PORTB3);
-
-  // Set pulse END time
-  OCR1B = pulse_ticks;
-}
-
-// Timer1 Compare Match B
-ISR(TIMER1_COMPB_vect) {
-
-  // Servo pulse END
-  PORTB &= ~(1 << PORTB3);
-}
-
-// Initialize Servo Timer
-void servo_begin() {
-
-  // D11 = PB3 output
-  DDRB |= (1 << DDB3);
-
-  PORTB &= ~(1 << PORTB3);
-
-  noInterrupts();
-
-  TCCR1A = 0;
-
-  // CTC mode, prescaler 8
-  // Timer frequency = 2MHz
-  TCCR1B = (1 << WGM12) | (1 << CS11);
-
-  TCNT1 = 0;
-
-  // 20ms period
-  OCR1A = 39999;
-
-  OCR1B = pulse_ticks;
-
-  // Clear interrupt flags
-  TIFR1 = (1 << OCF1A) | (1 << OCF1B);
-
-  // Enable Compare A and B interrupts
-  TIMSK1 = (1 << OCIE1A) | (1 << OCIE1B);
-
-  interrupts();
-}
-
-// Set Servo Angle
-void servo_write(int angle) {
-
-  angle = constrain(angle, 0, 180);
-
-  unsigned int us = PULSE_MIN + (long)angle * (PULSE_MAX - PULSE_MIN) / 180;
-
-  noInterrupts();
-
-  pulse_ticks = us * 2;
-
-  interrupts();
-}
-
-// Stop Servo Timer
-void servo_stop() {
-
-  noInterrupts();
-
-  TIMSK1 = 0;
-  TCCR1A = 0;
-  TCCR1B = 0;
-
-  interrupts();
-
-  PORTB &= ~(1 << PORTB3);
-}
+// Breathing brightness range
+const int MIN_BRIGHTNESS = 15;
+const int MAX_BRIGHTNESS = 180;
 
 // ========================================
-// 5. INPUT TEST FUNCTIONS
+// 5. SENSOR DATA
 // ========================================
 
-// Switch Test
-void testSwitches() {
+float temperature = NAN;
+float humidity = NAN;
 
-  Serial.print("Fortune: ");
-  Serial.print(digitalRead(SWITCH_FORTUNE_PIN) == LOW ? "PRESSED" : "RELEASED");
+int lightValue = 0;
 
-  Serial.print(" | Lie: ");
-  Serial.print(digitalRead(SWITCH_LIE_PIN) == LOW ? "PRESSED" : "RELEASED");
+bool dhtValid = false;
 
-  Serial.print(" | Advice: ");
-  Serial.print(digitalRead(SWITCH_ADVICE_PIN) == LOW ? "PRESSED" : "RELEASED");
+// ========================================
+// 6. TIMER VARIABLES
+// ========================================
 
-  Serial.print(" | Home: ");
-  Serial.println(digitalRead(SWITCH_HOME_PIN) == LOW ? "PRESSED" : "RELEASED");
-}
+unsigned long lastDHTTime = 0;
+unsigned long lastLightTime = 0;
+unsigned long lastSendTime = 0;
+unsigned long lastBreathTime = 0;
 
-// Light Sensor & Potentiometer Test
-void testAnalog() {
+// ========================================
+// 7. NEO PIXEL BREATHING EFFECT
+// ========================================
 
-  int lightValue = analogRead(LIGHT_SENSOR_PIN);
+void updateBreathingEffect() {
 
-  int potValue = analogRead(POTENTIOMETER_PIN);
+    unsigned long currentTime = millis();
 
-  Serial.print("Light Sensor: ");
-  Serial.print(lightValue);
+    if (currentTime - lastBreathTime < BREATH_INTERVAL) {
+        return;
+    }
 
-  Serial.print(" | Potentiometer: ");
-  Serial.println(potValue);
-}
+    lastBreathTime = currentTime;
 
-// Temperature & Humidity Test
-void testDHT() {
+    // Calculate breathing phase
+    unsigned long phase = currentTime % BREATH_PERIOD;
+    unsigned long halfPeriod = BREATH_PERIOD / 2;
 
-  float temperature = dht.readTemperature();
+    int brightness;
 
-  float humidity = dht.readHumidity();
+    if (phase < halfPeriod) {
 
-  if (isnan(temperature) || isnan(humidity)) {
+        brightness = MIN_BRIGHTNESS +
+            (MAX_BRIGHTNESS - MIN_BRIGHTNESS)
+            * phase / halfPeriod;
 
-    Serial.println("DHT reading failed!");
+    } else {
 
-    return;
-  }
+        brightness = MIN_BRIGHTNESS +
+            (MAX_BRIGHTNESS - MIN_BRIGHTNESS)
+            * (BREATH_PERIOD - phase) / halfPeriod;
+    }
 
-  Serial.print("Temperature: ");
-  Serial.print(temperature);
+    // Apply purple color to all pixels
+    int red = PURPLE_RED * brightness / 255;
+    int blue = PURPLE_BLUE * brightness / 255;
 
-  Serial.print(" C | Humidity: ");
-  Serial.print(humidity);
+    for (int i = 0; i < NUM_PIXELS; i++) {
 
-  Serial.println(" %");
-}
+        pixels.setPixelColor(
+            i,
+            pixels.Color(red, 0, blue, 0)
+        );
+    }
 
-// Ultrasonic Sensor Test
-void testUltrasonic() {
-
-  digitalWrite(TRIG_PIN, LOW);
-  delayMicroseconds(2);
-
-  digitalWrite(TRIG_PIN, HIGH);
-  delayMicroseconds(10);
-
-  digitalWrite(TRIG_PIN, LOW);
-
-  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
-
-  if (duration == 0) {
-
-    Serial.println("No echo detected");
-
-    return;
-  }
-
-  float distance = duration * 0.0343 / 2;
-
-  Serial.print("Distance: ");
-  Serial.print(distance);
-
-  Serial.println(" cm");
+    pixels.show();
 }
 
 // ========================================
-// 6. OUTPUT TEST FUNCTIONS
+// 8. READ DHT22
 // ========================================
 
-// NeoPixel Test
-void testNeoPixel() {
+void readDHTSensor() {
 
-  pixels.clear();
+    unsigned long currentTime = millis();
 
-  pixels.setPixelColor(0, pixels.Color(255, 0, 0, 0));
-  pixels.show();
-  delay(700);
+    if (currentTime - lastDHTTime < DHT_INTERVAL) {
+        return;
+    }
 
-  pixels.clear();
+    lastDHTTime = currentTime;
 
-  pixels.setPixelColor(0, pixels.Color(0, 255, 0, 0));
-  pixels.show();
-  delay(700);
+    float newTemperature = dht.readTemperature();
+    float newHumidity = dht.readHumidity();
 
-  pixels.clear();
+    if (isnan(newTemperature) || isnan(newHumidity)) {
 
-  pixels.setPixelColor(0, pixels.Color(0, 0, 255, 0));
-  pixels.show();
-  delay(700);
+        dhtValid = false;
 
-  pixels.clear();
+        Serial.println("ERROR,DHT");
 
-  pixels.setPixelColor(0, pixels.Color(0, 0, 0, 255));
-  pixels.show();
-  delay(700);
+        return;
+    }
 
-  pixels.clear();
-  pixels.show();
+    temperature = newTemperature;
+    humidity = newHumidity;
 
-  Serial.println("NeoPixel test finished");
-}
-
-// Buzzer Test
-void testBuzzer() {
-
-  tone(BUZZER_PIN, 1000);
-
-  delay(300);
-
-  noTone(BUZZER_PIN);
-
-  Serial.println("Buzzer test finished");
-}
-
-// Servo Motor Test
-void testServo() {
-
-  Serial.println("Servo test started");
-
-  servo_begin();
-
-  servo_write(0);
-  delay(700);
-
-  servo_write(90);
-  delay(700);
-
-  servo_write(180);
-  delay(700);
-
-  servo_write(90);
-  delay(700);
-
-  servo_stop();
-
-  Serial.println("Servo test finished");
+    dhtValid = true;
 }
 
 // ========================================
-// 7. DC MOTOR TEST
+// 9. READ LIGHT SENSOR
 // ========================================
 
-void stopMotor() {
+void readLightSensor() {
 
-  analogWrite(MOTOR_PWMA_PIN, 0);
+    unsigned long currentTime = millis();
 
-  digitalWrite(MOTOR_AIN1_PIN, LOW);
+    if (currentTime - lastLightTime < LIGHT_INTERVAL) {
+        return;
+    }
 
-  digitalWrite(MOTOR_AIN2_PIN, LOW);
+    lastLightTime = currentTime;
 
-  digitalWrite(MOTOR_STBY_PIN, LOW);
-}
-
-void testMotor() {
-
-  Serial.println("Motor forward");
-
-  digitalWrite(MOTOR_STBY_PIN, HIGH);
-
-  digitalWrite(MOTOR_AIN1_PIN, HIGH);
-
-  digitalWrite(MOTOR_AIN2_PIN, LOW);
-
-  analogWrite(MOTOR_PWMA_PIN, 150);
-
-  delay(1500);
-
-  stopMotor();
-
-  delay(1000);
-
-  Serial.println("Motor reverse");
-
-  digitalWrite(MOTOR_STBY_PIN, HIGH);
-
-  digitalWrite(MOTOR_AIN1_PIN, LOW);
-
-  digitalWrite(MOTOR_AIN2_PIN, HIGH);
-
-  analogWrite(MOTOR_PWMA_PIN, 150);
-
-  delay(1500);
-
-  stopMotor();
-
-  Serial.println("Motor test finished");
+    lightValue = analogRead(LIGHT_SENSOR_PIN);
 }
 
 // ========================================
-// 8. INPUT TEST MODE
+// 10. SEND DATA TO PC
 // ========================================
 
-char activeTest = 0;
+void sendSensorData() {
 
-unsigned long lastTestTime = 0;
+    unsigned long currentTime = millis();
+
+    if (currentTime - lastSendTime < SEND_INTERVAL) {
+        return;
+    }
+
+    lastSendTime = currentTime;
+
+    if (!dhtValid) {
+        return;
+    }
+
+    // Data format:
+    // HOME,temperature,humidity,light
+
+    Serial.print("HOME,");
+
+    Serial.print(temperature, 1);
+    Serial.print(",");
+
+    Serial.print(humidity, 1);
+    Serial.print(",");
+
+    Serial.println(lightValue);
+}
 
 // ========================================
-// 9. SETUP
+// 11. SETUP
 // ========================================
 
 void setup() {
 
-  Serial.begin(9600);
+    // UART communication with PC
+    Serial.begin(9600);
 
-  // Switches
-  pinMode(SWITCH_FORTUNE_PIN, INPUT_PULLUP);
+    // Initialize DHT22
+    dht.begin();
 
-  pinMode(SWITCH_LIE_PIN, INPUT_PULLUP);
+    // Initialize light sensor
+    lightValue = analogRead(LIGHT_SENSOR_PIN);
 
-  pinMode(SWITCH_ADVICE_PIN, INPUT_PULLUP);
+    // Initialize NeoPixel
+    pixels.begin();
+    pixels.clear();
+    pixels.show();
 
-  pinMode(SWITCH_HOME_PIN, INPUT_PULLUP);
+    // Enter HOME mode
+    Serial.println("READY,HOME");
 
-  // Ultrasonic Sensor
-  pinMode(TRIG_PIN, OUTPUT);
-
-  pinMode(ECHO_PIN, INPUT);
-
-  // Buzzer
-  pinMode(BUZZER_PIN, OUTPUT);
-
-  // DC Motor Driver
-  pinMode(MOTOR_PWMA_PIN, OUTPUT);
-
-  pinMode(MOTOR_AIN1_PIN, OUTPUT);
-
-  pinMode(MOTOR_AIN2_PIN, OUTPUT);
-
-  pinMode(MOTOR_STBY_PIN, OUTPUT);
-
-  stopMotor();
-
-  // Temperature & Humidity Sensor
-  dht.begin();
-
-  // NeoPixel
-  pixels.begin();
-
-  pixels.clear();
-
-  pixels.show();
-
-  Serial.println();
-  Serial.println("===== COMPONENT TEST =====");
-
-  Serial.println("s : Switch test");
-
-  Serial.println("a : Analog sensor test");
-
-  Serial.println("d : Temperature/Humidity test");
-
-  Serial.println("u : Ultrasonic test");
-
-  Serial.println("n : NeoPixel test");
-
-  Serial.println("b : Buzzer test");
-
-  Serial.println("v : Servo test");
-
-  Serial.println("m : DC motor test");
-
-  Serial.println("x : Stop test");
+    lastDHTTime = millis();
+    lastLightTime = millis();
+    lastSendTime = millis();
+    lastBreathTime = millis();
 }
 
 // ========================================
-// 10. LOOP
+// 12. LOOP
 // ========================================
 
 void loop() {
 
-  // Receive Serial Command
-  if (Serial.available()) {
+    // 1. Purple breathing effect
+    updateBreathingEffect();
 
-    char command = Serial.read();
+    // 2. Read temperature and humidity
+    readDHTSensor();
 
-    switch (command) {
+    // 3. Read light sensor
+    readLightSensor();
 
-    case 's':
-    case 'a':
-    case 'd':
-    case 'u':
-
-      activeTest = command;
-
-      lastTestTime = 0;
-
-      Serial.println("Input test started");
-
-      break;
-
-    case 'n':
-
-      activeTest = 0;
-
-      testNeoPixel();
-
-      break;
-
-    case 'b':
-
-      activeTest = 0;
-
-      testBuzzer();
-
-      break;
-
-    case 'v':
-
-      activeTest = 0;
-
-      stopMotor();
-
-      testServo();
-
-      break;
-
-    case 'm':
-
-      activeTest = 0;
-
-      stopMotor();
-
-      testMotor();
-
-      break;
-
-    case 'x':
-
-      activeTest = 0;
-
-      stopMotor();
-
-      pixels.clear();
-
-      pixels.show();
-
-      noTone(BUZZER_PIN);
-
-      servo_stop();
-
-      Serial.println("All tests stopped");
-
-      break;
-    }
-  }
-
-  // Continuous Input Tests
-  unsigned long currentTime = millis();
-
-  unsigned long interval = 200;
-
-  if (activeTest == 'd') {
-    interval = 2000;
-  }
-
-  if (activeTest == 'u') {
-    interval = 300;
-  }
-
-  if (activeTest == 's') {
-    interval = 100;
-  }
-
-  if (activeTest != 0 && currentTime - lastTestTime >= interval) {
-
-    lastTestTime = currentTime;
-
-    switch (activeTest) {
-
-    case 's':
-      testSwitches();
-      break;
-
-    case 'a':
-      testAnalog();
-      break;
-
-    case 'd':
-      testDHT();
-      break;
-
-    case 'u':
-      testUltrasonic();
-      break;
-    }
-  }
+    // 4. Send sensor data to PC
+    sendSensorData();
 }
