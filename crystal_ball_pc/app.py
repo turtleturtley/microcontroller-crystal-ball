@@ -254,6 +254,7 @@ class CrystalBallWindow(QMainWindow):
         self.last_reading = None
         self.mode_buttons: list[QPushButton] = []
         self._fortune_result: str | None = None
+        self._lie_diagnostics = ""
         self._build_ui()
         self._refresh_ports()
         self._clock = QTimer(self)
@@ -400,6 +401,18 @@ class CrystalBallWindow(QMainWindow):
         self.connection_label.setText(f"연결 중 · {port}")
 
     def _handle_line(self, line: str):
+        fields = [field.strip() for field in line.strip().split(",")]
+        if len(fields) == 7 and fields[:2] == ["LIE", "DATA"]:
+            try:
+                delta_temp, delta_humidity = map(float, fields[4:6])
+                sample_count = int(fields[6])
+                self._lie_diagnostics = (
+                    f"측정 변화량: 온도 {delta_temp:.1f}°C, 습도 {delta_humidity:.1f}%RH "
+                    f"(새 측정 {sample_count}회)"
+                )
+            except ValueError:
+                self._lie_diagnostics = "측정 변화량을 읽지 못했어요."
+            return
         event = parse_device_event(line)
         if event is DeviceEvent.HOME:
             self._show_home()
@@ -408,7 +421,15 @@ class CrystalBallWindow(QMainWindow):
         elif event in (DeviceEvent.FORTUNE_DONE, DeviceEvent.FORTUNE_RESULT):
             self._show_fortune_result()
         elif event is DeviceEvent.LIE:
-            self._show_other_mode("거짓말탐지기")
+            self._show_lie_ready()
+        elif event is DeviceEvent.LIE_MEASURING:
+            self._show_lie_measuring()
+        elif event is DeviceEvent.LIE_TRUTH:
+            self._show_lie_result(is_liar=False)
+        elif event is DeviceEvent.LIE_LIAR:
+            self._show_lie_result(is_liar=True)
+        elif event is DeviceEvent.LIE_SENSOR_ERROR:
+            self._show_lie_sensor_error()
         elif event is DeviceEvent.ADVICE:
             self._show_other_mode("결정사")
         reading = parse_home_line(line)
@@ -461,6 +482,29 @@ class CrystalBallWindow(QMainWindow):
         self.fortune_panel.clear()
         self.fortune_panel.hide()
         self.message_label.setText(f"{mode} 모드 선택됨 · 콘텐츠는 다음 단계에서 연결할 수 있어요.")
+
+    def _show_lie_ready(self):
+        self._fortune_result = None
+        self._lie_diagnostics = ""
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("온습도 센서에 손을 올려주세요. 질문한 뒤 탐지 스위치를 한 번 더 누르세요.")
+
+    def _show_lie_measuring(self):
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("손을 센서에 올린 채 기다려 주세요… 4초 동안 온습도 변화를 측정합니다.")
+
+    def _show_lie_result(self, is_liar: bool):
+        result = "거짓으로 나왔어요 · 온습도 변화가 기준보다 컸어요. 애앵~" if is_liar else "진실로 나왔어요 · 온습도 변화가 작았어요. 띨롱!"
+        if self._lie_diagnostics:
+            result += f"\n{self._lie_diagnostics}"
+        self.message_label.setText(result)
+
+    def _show_lie_sensor_error(self):
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("온습도 센서값을 읽지 못했어요. 센서를 확인하고 다시 눌러 주세요.")
 
     def _show_fortune_spinning(self):
         self._fortune_result = None

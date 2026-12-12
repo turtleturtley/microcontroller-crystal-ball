@@ -18,6 +18,10 @@ class DeviceEvent(Enum):
     FORTUNE_RESULT = "FORTUNE_RESULT"
     FORTUNE_DONE = "FORTUNE_DONE"
     LIE = "LIE"
+    LIE_MEASURING = "LIE_MEASURING"
+    LIE_TRUTH = "LIE_TRUTH"
+    LIE_LIAR = "LIE_LIAR"
+    LIE_SENSOR_ERROR = "LIE_SENSOR_ERROR"
     ADVICE = "ADVICE"
 
 
@@ -37,6 +41,14 @@ def parse_device_event(line: str) -> DeviceEvent | None:
         return DeviceEvent.FORTUNE_RESULT
     if fields in (["MODE", "LIE"], ["STATE", "LIE"]):
         return DeviceEvent.LIE
+    if fields in (["LIE", "MEASURING"], ["STATE", "LIE", "MEASURING"]):
+        return DeviceEvent.LIE_MEASURING
+    if fields in (["LIE", "RESULT", "TRUTH"], ["STATE", "LIE", "TRUTH"]):
+        return DeviceEvent.LIE_TRUTH
+    if fields in (["LIE", "RESULT", "LIAR"], ["STATE", "LIE", "LIAR"]):
+        return DeviceEvent.LIE_LIAR
+    if fields == ["LIE", "ERROR", "SENSOR"]:
+        return DeviceEvent.LIE_SENSOR_ERROR
     if fields in (["MODE", "ADVICE"], ["STATE", "ADVICE"]):
         return DeviceEvent.ADVICE
     return None

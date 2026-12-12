@@ -103,7 +103,7 @@ unsigned long lastSendTime = 0;
 unsigned long lastBreathTime = 0;
 
 // Mode and debounced switch state. All interaction is polled; no ISR is used.
-enum BallMode { POWER_OFF_MODE, HOME_MODE, FORTUNE_SPINNING, FORTUNE_RESULT, LIE_MODE, ADVICE_MODE };
+enum BallMode { POWER_OFF_MODE, HOME_MODE, FORTUNE_SPINNING, FORTUNE_RESULT, LIE_MODE, LIE_RESULT_TRUTH, LIE_RESULT_LIAR, ADVICE_MODE };
 BallMode ballMode = POWER_OFF_MODE;
 bool lastFortuneReading = HIGH;
 bool lastHomeReading = HIGH;
@@ -125,11 +125,28 @@ unsigned long lastBuzzerStep = 0;
 uint8_t spinPosition = 0;
 uint8_t spinStepCount = 0;
 uint8_t buzzerStep = 0;
+bool lieTestActive = false;
+float lieBaselineTemperature = NAN;
+float lieBaselineHumidity = NAN;
+float lieMaxTemperatureDelta = 0;
+float lieMaxHumidityDelta = 0;
+uint8_t lieSampleCount = 0;
+uint8_t liePixelPosition = 0;
+uint8_t lieDrumBeatIndex = 0;
+unsigned long lieTestStarted = 0;
+unsigned long lieLastDHTTimeSeen = 0;
+unsigned long lieLastPixelStep = 0;
+unsigned long lieNextDrumBeat = 0;
 char serialCommandBuffer[24];
 uint8_t serialCommandLength = 0;
 const unsigned long SWITCH_DEBOUNCE_MS = 35;
 const unsigned long HOME_TOGGLE_HOLD_MS = 2000;
 const unsigned long SPIN_STEP_MS = 75;
+const unsigned long LIE_TEST_DURATION_MS = 4000;
+const unsigned long LIE_PIXEL_STEP_MS = 75;
+const unsigned long LIE_DRUM_BEAT_MS = 125;
+const float LIE_TEMP_DELTA_THRESHOLD = 0.2f;
+const float LIE_HUMIDITY_DELTA_THRESHOLD = 1.0f;
 
 const int MOTOR_SPEED = 190;
 
@@ -139,8 +156,9 @@ const int MOTOR_SPEED = 190;
 
 void updateBreathingEffect() {
 
-    // HOME and unfinished modes breathe; Fortune owns the pixels while spinning/resulting.
-    if (ballMode == POWER_OFF_MODE || ballMode == FORTUNE_SPINNING || ballMode == FORTUNE_RESULT) return;
+    // Lie results and all animated effects own the pixels while active.
+    if (ballMode == POWER_OFF_MODE || ballMode == FORTUNE_SPINNING || ballMode == FORTUNE_RESULT ||
+        ballMode == LIE_RESULT_TRUTH || ballMode == LIE_RESULT_LIAR || lieTestActive) return;
 
     unsigned long currentTime = millis();
 
@@ -169,15 +187,19 @@ void updateBreathingEffect() {
             * (BREATH_PERIOD - phase) / halfPeriod;
     }
 
-    // Apply purple color to all pixels
-    int red = PURPLE_RED * brightness / 255;
-    int blue = PURPLE_BLUE * brightness / 255;
+    // HOME/default modes breathe purple; Lie mode breathes yellow.
+    int baseRed = ballMode == LIE_MODE ? 255 : PURPLE_RED;
+    int baseGreen = ballMode == LIE_MODE ? 170 : 0;
+    int baseBlue = ballMode == LIE_MODE ? 0 : PURPLE_BLUE;
+    int red = baseRed * brightness / 255;
+    int green = baseGreen * brightness / 255;
+    int blue = baseBlue * brightness / 255;
 
     for (int i = 0; i < NUM_PIXELS; i++) {
 
         pixels.setPixelColor(
             i,
-            pixels.Color(red, 0, blue, 0)
+            pixels.Color(red, green, blue, 0)
         );
     }
 
@@ -194,6 +216,17 @@ void stopMotor() {
     digitalWrite(MOTOR_STBY_PIN, LOW);
 }
 
+void silenceBuzzer() {
+    noTone(BUZZER_PIN);
+    // Hi-Z prevents an inverted/active-low buzzer module from chirping at idle.
+    pinMode(BUZZER_PIN, INPUT);
+}
+
+void playBuzzerTone(unsigned int frequency, unsigned long durationMs) {
+    pinMode(BUZZER_PIN, OUTPUT);
+    tone(BUZZER_PIN, frequency, durationMs);
+}
+
 void startMotor() {
     digitalWrite(MOTOR_STBY_PIN, HIGH);
     digitalWrite(MOTOR_AIN1_PIN, HIGH);
@@ -203,8 +236,9 @@ void startMotor() {
 
 void startFortune() {
     if (ballMode == POWER_OFF_MODE || ballMode == FORTUNE_SPINNING) return;
+    lieTestActive = false;
     stopMotor();
-    noTone(BUZZER_PIN);
+    silenceBuzzer();
     ballMode = FORTUNE_SPINNING;
     spinPosition = 0;
     spinStepCount = 0;
@@ -217,19 +251,21 @@ void startFortune() {
 }
 
 void activateHome() {
+    lieTestActive = false;
     ballMode = HOME_MODE;
     lastBreathTime = millis() - BREATH_INTERVAL;
     stopMotor();
-    noTone(BUZZER_PIN);
+    silenceBuzzer();
     pixels.clear();
     pixels.show();
     Serial.println("MODE,HOME");
 }
 
 void powerOff() {
+    lieTestActive = false;
     ballMode = POWER_OFF_MODE;
     stopMotor();
-    noTone(BUZZER_PIN);
+    silenceBuzzer();
     pixels.clear();
     pixels.show();
     Serial.println("MODE,OFF");
@@ -237,10 +273,11 @@ void powerOff() {
 
 void returnHome() {
     if (ballMode == POWER_OFF_MODE) return;
+    lieTestActive = false;
     bool changed = ballMode != HOME_MODE;
     ballMode = HOME_MODE;
     stopMotor();
-    noTone(BUZZER_PIN);
+    silenceBuzzer();
     pixels.clear();
     pixels.show();
     if (changed) Serial.println("MODE,HOME");
@@ -248,13 +285,104 @@ void returnHome() {
 
 void selectPlaceholderMode(BallMode mode, const char *name) {
     if (ballMode == POWER_OFF_MODE || ballMode == mode) return;
+    lieTestActive = false;
     ballMode = mode;
     stopMotor();
-    noTone(BUZZER_PIN);
+    silenceBuzzer();
     pixels.clear();
     pixels.show();
     Serial.print("MODE,");
     Serial.println(name);
+}
+
+void startLieTest() {
+    if (ballMode != LIE_MODE || lieTestActive) return;
+    if (!dhtValid) {
+        Serial.println("LIE,ERROR,SENSOR");
+        return;
+    }
+    // The hand is already on the sensor: use the reading at this second press.
+    lieBaselineTemperature = temperature;
+    lieBaselineHumidity = humidity;
+    lieMaxTemperatureDelta = 0;
+    lieMaxHumidityDelta = 0;
+    lieSampleCount = 0;
+    lieLastDHTTimeSeen = lastDHTTime;
+    lieTestStarted = millis();
+    lieNextDrumBeat = lieTestStarted;
+    lieLastPixelStep = lieTestStarted;
+    liePixelPosition = 0;
+    lieDrumBeatIndex = 0;
+    lieTestActive = true;
+    silenceBuzzer();
+    Serial.println("LIE,MEASURING");
+}
+
+void finishLieTest() {
+    lieTestActive = false;
+    silenceBuzzer();
+    if (lieSampleCount == 0) {
+        ballMode = LIE_MODE;
+        Serial.println("LIE,ERROR,SENSOR");
+        return;
+    }
+    bool isLiar = lieMaxTemperatureDelta >= LIE_TEMP_DELTA_THRESHOLD ||
+                  lieMaxHumidityDelta >= LIE_HUMIDITY_DELTA_THRESHOLD;
+    ballMode = isLiar ? LIE_RESULT_LIAR : LIE_RESULT_TRUTH;
+    Serial.print("LIE,DATA,");
+    Serial.print(lieBaselineTemperature, 1); Serial.print(',');
+    Serial.print(lieBaselineHumidity, 1); Serial.print(',');
+    Serial.print(lieMaxTemperatureDelta, 1); Serial.print(',');
+    Serial.print(lieMaxHumidityDelta, 1); Serial.print(',');
+    Serial.println(lieSampleCount);
+    buzzerStep = 0;
+    lastBuzzerStep = millis();
+    if (isLiar) {
+        setAllPixels(255, 0, 0);
+        playBuzzerTone(1100, 90);
+        Serial.println("LIE,RESULT,LIAR");
+    } else {
+        setAllPixels(0, 255, 0);
+        playBuzzerTone(1319, 110);
+        Serial.println("LIE,RESULT,TRUTH");
+    }
+}
+
+void updateLieTest() {
+    if (!lieTestActive) return;
+    unsigned long now = millis();
+
+    if (lastDHTTime != lieLastDHTTimeSeen) {
+        lieLastDHTTimeSeen = lastDHTTime;
+        if (dhtValid) {
+            float temperatureDelta = temperature - lieBaselineTemperature;
+            float humidityDelta = humidity - lieBaselineHumidity;
+            if (temperatureDelta < 0) temperatureDelta = -temperatureDelta;
+            if (humidityDelta < 0) humidityDelta = -humidityDelta;
+            if (temperatureDelta > lieMaxTemperatureDelta) lieMaxTemperatureDelta = temperatureDelta;
+            if (humidityDelta > lieMaxHumidityDelta) lieMaxHumidityDelta = humidityDelta;
+            lieSampleCount++;
+        }
+    }
+
+    if (now >= lieNextDrumBeat) {
+        playBuzzerTone((lieDrumBeatIndex % 2) ? 260 : 220, 80);
+        lieDrumBeatIndex++;
+        lieNextDrumBeat += LIE_DRUM_BEAT_MS;
+    }
+
+    if (now - lieTestStarted >= LIE_TEST_DURATION_MS) finishLieTest();
+}
+
+void updateLieAnimation() {
+    if (!lieTestActive || ballMode != LIE_MODE) return;
+    unsigned long now = millis();
+    if (now - lieLastPixelStep < LIE_PIXEL_STEP_MS) return;
+    lieLastPixelStep = now;
+    pixels.clear();
+    liePixelPosition = (liePixelPosition + 1) % NUM_PIXELS;
+    pixels.setPixelColor(liePixelPosition, pixels.Color(255, 170, 0, 0));
+    pixels.show();
 }
 
 void finishFortune() {
@@ -263,7 +391,7 @@ void finishFortune() {
     setAllPixels(PURPLE_RED, 0, PURPLE_BLUE);
     buzzerStep = 0;
     lastBuzzerStep = millis();
-    tone(BUZZER_PIN, 784, 105);
+    playBuzzerTone(784, 105);
     Serial.println("FORTUNE,DONE");
 }
 
@@ -284,20 +412,40 @@ void updateFortune() {
 }
 
 void updateBuzzer() {
-    // Three rising chime notes with a longer, rounded final note: "pyo-ro-rong".
-    static const unsigned int notes[] = {784, 1047, 1568};
-    static const unsigned int durations[] = {105, 145, 320};
-    static const unsigned int gaps[] = {38, 28, 0};
-    const uint8_t noteCount = sizeof(notes) / sizeof(notes[0]);
-    if (ballMode != FORTUNE_RESULT || buzzerStep >= noteCount) return;
+    static const unsigned int fortuneNotes[] = {784, 1047, 1568};
+    static const unsigned int fortuneDurations[] = {105, 145, 320};
+    static const unsigned int fortuneGaps[] = {38, 28, 0};
+    static const unsigned int truthNotes[] = {1319, 1760};
+    static const unsigned int truthDurations[] = {110, 300};
+    static const unsigned int truthGaps[] = {30, 0};
+    // A short stepped-down then rising siren: "애앵~".
+    static const unsigned int liarNotes[] = {1100, 1000, 900, 800, 700, 650, 700, 800, 900};
+    static const unsigned int liarDurations[] = {90, 90, 90, 100, 120, 180, 140, 140, 240};
+    static const unsigned int liarGaps[] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const unsigned int *notes = NULL;
+    const unsigned int *durations = NULL;
+    const unsigned int *gaps = NULL;
+    uint8_t noteCount = 0;
+
+    if (ballMode == FORTUNE_RESULT) {
+        notes = fortuneNotes; durations = fortuneDurations; gaps = fortuneGaps; noteCount = 3;
+    } else if (ballMode == LIE_RESULT_TRUTH) {
+        notes = truthNotes; durations = truthDurations; gaps = truthGaps; noteCount = 2;
+    } else if (ballMode == LIE_RESULT_LIAR) {
+        notes = liarNotes; durations = liarDurations; gaps = liarGaps; noteCount = 9;
+    } else {
+        return;
+    }
+
+    if (buzzerStep >= noteCount) return;
     unsigned long now = millis();
     if (now - lastBuzzerStep < durations[buzzerStep] + gaps[buzzerStep]) return;
     buzzerStep++;
     if (buzzerStep < noteCount) {
         lastBuzzerStep = now;
-        tone(BUZZER_PIN, notes[buzzerStep], durations[buzzerStep]);
+        playBuzzerTone(notes[buzzerStep], durations[buzzerStep]);
     } else {
-        noTone(BUZZER_PIN);
+        silenceBuzzer();
     }
 }
 
@@ -309,14 +457,20 @@ void handleSerialCommands() {
             serialCommandBuffer[serialCommandLength] = '\0';
             if (strcmp(serialCommandBuffer, "CMD,FORTUNE") == 0) startFortune();
             else if (strcmp(serialCommandBuffer, "CMD,HOME") == 0) returnHome();
-            else if (strcmp(serialCommandBuffer, "CMD,LIE") == 0) selectPlaceholderMode(LIE_MODE, "LIE");
+            else if (strcmp(serialCommandBuffer, "CMD,LIE") == 0) {
+                if (ballMode == LIE_MODE) startLieTest();
+                else selectPlaceholderMode(LIE_MODE, "LIE");
+            }
             else if (strcmp(serialCommandBuffer, "CMD,ADVICE") == 0) selectPlaceholderMode(ADVICE_MODE, "ADVICE");
             else if (strcmp(serialCommandBuffer, "CMD,STATE") == 0) {
                 if (ballMode == POWER_OFF_MODE) Serial.println("STATE,OFF");
                 else if (ballMode == HOME_MODE) Serial.println("STATE,HOME");
                 else if (ballMode == FORTUNE_SPINNING) Serial.println("STATE,FORTUNE,SPINNING");
                 else if (ballMode == FORTUNE_RESULT) Serial.println("STATE,FORTUNE,RESULT");
+                else if (ballMode == LIE_MODE && lieTestActive) Serial.println("STATE,LIE,MEASURING");
                 else if (ballMode == LIE_MODE) Serial.println("STATE,LIE");
+                else if (ballMode == LIE_RESULT_TRUTH) Serial.println("STATE,LIE,TRUTH");
+                else if (ballMode == LIE_RESULT_LIAR) Serial.println("STATE,LIE,LIAR");
                 else Serial.println("STATE,ADVICE");
             }
             serialCommandLength = 0;
@@ -341,7 +495,10 @@ void updateSwitches() {
     if (reading != lastLieReading) { lastLieChange = now; lastLieReading = reading; }
     if (now - lastLieChange >= SWITCH_DEBOUNCE_MS && reading != stableLieState) {
         stableLieState = reading;
-        if (stableLieState == LOW) selectPlaceholderMode(LIE_MODE, "LIE");
+        if (stableLieState == LOW) {
+            if (ballMode == LIE_MODE) startLieTest();
+            else selectPlaceholderMode(LIE_MODE, "LIE");
+        }
     }
 
     reading = digitalRead(SWITCH_ADVICE_PIN);
@@ -471,7 +628,7 @@ void setup() {
     pinMode(MOTOR_AIN1_PIN, OUTPUT);
     pinMode(MOTOR_AIN2_PIN, OUTPUT);
     pinMode(MOTOR_STBY_PIN, OUTPUT);
-    pinMode(BUZZER_PIN, OUTPUT);
+    silenceBuzzer();
     stopMotor();
 
     // Initialize DHT22
@@ -513,11 +670,18 @@ void loop() {
     updateFortune();
     updateBuzzer();
 
+    // Only the intended Fortune/Lie cues may sound; all waiting modes stay silent.
+    bool buzzerEffectActive = ballMode == FORTUNE_RESULT || lieTestActive ||
+                              ballMode == LIE_RESULT_TRUTH || ballMode == LIE_RESULT_LIAR;
+    if (!buzzerEffectActive) silenceBuzzer();
+
     // 1. Purple breathing effect
     updateBreathingEffect();
 
-    // 2. Read temperature and humidity
+    // 2. Read temperature and humidity, then update the four-second lie test.
     readDHTSensor();
+    updateLieTest();
+    updateLieAnimation();
 
     // 3. Read light sensor
     readLightSensor();
