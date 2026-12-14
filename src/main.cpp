@@ -100,6 +100,7 @@ int lightValue = 0;
 bool dhtValid = false;
 volatile bool lieServoPulseHigh = false;
 volatile unsigned int lieServoPulseTicks = SERVO_HOME_PULSE_TICKS;
+volatile uint32_t lieServoLastLowAtMicros = 0;
 bool lieServoMoveActive = false;
 bool lieServoMoveTowardLie = false;
 bool lieServoAtLiePosition = false;
@@ -178,6 +179,25 @@ void beginPixelFrame() {
 }
 
 void showPixelFrame() {
+    // Keep NeoPixel's interrupt blackout inside the servo's LOW pulse interval.
+    uint8_t oldSREG = SREG;
+    cli();
+    bool servoRunning = (TIMSK1 & _BV(OCIE1A)) != 0;
+    bool pulseHigh = lieServoPulseHigh;
+    uint32_t lowEdgeAt = lieServoLastLowAtMicros;
+    SREG = oldSREG;
+
+    if (servoRunning) {
+        if (pulseHigh) {
+            while (lieServoPulseHigh) {}
+            oldSREG = SREG;
+            cli();
+            lowEdgeAt = lieServoLastLowAtMicros;
+            SREG = oldSREG;
+        }
+        while ((uint32_t)(micros() - lowEdgeAt) < 1000UL) {}
+    }
+
     pixels.setBrightness(neoPixelBrightness);
     pixels.show();
 }
@@ -209,8 +229,7 @@ void updatePixelBrightness() {
     if (targetBrightness == neoPixelBrightness) return;
     neoPixelBrightness = targetBrightness;
     // Rescale the current frame immediately when distance or the knob setting changes.
-    pixels.setBrightness(neoPixelBrightness);
-    pixels.show();
+    showPixelFrame();
 }
 
 // ========================================
@@ -287,6 +306,7 @@ void startLieServoSignal(unsigned int pulseTicks) {
     uint8_t oldSREG = SREG;
     cli();
     lieServoPulseTicks = pulseTicks;
+    lieServoLastLowAtMicros = 0;
     pinMode(SERVO_PIN, OUTPUT);
     digitalWrite(SERVO_PIN, HIGH);
     lieServoPulseHigh = true;
@@ -333,6 +353,7 @@ ISR(TIMER1_COMPA_vect) {
     if (lieServoPulseHigh) {
         digitalWrite(SERVO_PIN, LOW);
         lieServoPulseHigh = false;
+        lieServoLastLowAtMicros = micros();
         OCR1A += SERVO_FRAME_TICKS - lieServoPulseTicks;
     } else {
         digitalWrite(SERVO_PIN, HIGH);
@@ -406,7 +427,10 @@ void startAdvice() {
 }
 
 void selectAdviceMode() {
-    if (ballMode == POWER_OFF_MODE) return;
+    if (ballMode == POWER_OFF_MODE) {
+        Serial.println("MODE,OFF");
+        return;
+    }
     if (ballMode == ADVICE_MODE) {
         startAdvice();
         return;

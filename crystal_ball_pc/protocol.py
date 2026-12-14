@@ -13,6 +13,7 @@ class SensorReading:
 
 
 class DeviceEvent(Enum):
+    OFF = "OFF"
     HOME = "HOME"
     FORTUNE_SPINNING = "FORTUNE_SPINNING"
     FORTUNE_RESULT = "FORTUNE_RESULT"
@@ -34,6 +35,8 @@ def parse_device_event(line: str) -> DeviceEvent | None:
     if ">" in text:
         text = text.rsplit(">", 1)[-1].strip()
     fields = [field.strip().upper() for field in text.split(",")]
+    if fields in (["READY", "OFF"], ["MODE", "OFF"], ["STATE", "OFF"]):
+        return DeviceEvent.OFF
     if fields in (["MODE", "HOME"], ["STATE", "HOME"]):
         return DeviceEvent.HOME
     if fields in (["FORTUNE", "START"], ["STATE", "FORTUNE", "SPINNING"]):
