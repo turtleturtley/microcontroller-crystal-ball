@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 #include <DHT.h>
+#include <avr/interrupt.h>
 
 // ========================================
 // Crystal Ball Project
@@ -39,6 +40,11 @@ const int NUM_PIXELS = 16;
 
 // Servo Motor
 const int SERVO_PIN = 11;
+const unsigned int SERVO_HOME_PULSE_TICKS = 1200; // 약 4~5° (기본)
+const unsigned int LIE_SERVO_PULSE_TICKS  = 3156; // 약 92° (거짓말 탐지)
+const unsigned int SERVO_FRAME_TICKS = 40000; // 20 ms at Timer1's 0.5 us tick.
+const unsigned long SERVO_MOVE_TIME_MS = 2000;
+const bool SERVO_RELEASE_AFTER_MOVE = true;
 
 // DC Motor Driver TB6612FNG
 const int MOTOR_PWMA_PIN = 5;
@@ -92,6 +98,12 @@ float humidity = NAN;
 int lightValue = 0;
 
 bool dhtValid = false;
+volatile bool lieServoPulseHigh = false;
+volatile unsigned int lieServoPulseTicks = SERVO_HOME_PULSE_TICKS;
+bool lieServoMoveActive = false;
+bool lieServoMoveTowardLie = false;
+bool lieServoAtLiePosition = false;
+unsigned long lieServoMoveStartedAt = 0;
 
 // ========================================
 // 6. TIMER VARIABLES
@@ -149,7 +161,14 @@ const float LIE_TEMP_DELTA_THRESHOLD = 0.2f;
 const float LIE_HUMIDITY_DELTA_THRESHOLD = 1.0f;
 
 const int MOTOR_SPEED = 190;
-uint8_t neoPixelBrightness = 255;
+const uint8_t MIN_PERSON_AWAY_BRIGHTNESS = 8;
+const float PERSON_DETECTION_DISTANCE_CM = 100.0f;
+const unsigned long ULTRASONIC_INTERVAL_MS = 150;
+const unsigned long ULTRASONIC_TIMEOUT_US = 18000UL;
+uint8_t potentiometerBrightness = 255;
+uint8_t neoPixelBrightness = MIN_PERSON_AWAY_BRIGHTNESS;
+bool personNearby = false;
+unsigned long lastUltrasonicRead = 0;
 unsigned long lastPotentiometerRead = 0;
 const unsigned long POTENTIOMETER_INTERVAL_MS = 50;
 
@@ -163,15 +182,33 @@ void showPixelFrame() {
     pixels.show();
 }
 
+void updateUltrasonicPresence() {
+    unsigned long now = millis();
+    if (now - lastUltrasonicRead < ULTRASONIC_INTERVAL_MS) return;
+    lastUltrasonicRead = now;
+
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+
+    unsigned long echoDuration = pulseIn(ECHO_PIN, HIGH, ULTRASONIC_TIMEOUT_US);
+    bool detected = echoDuration > 0 && (echoDuration / 58.0f) <= PERSON_DETECTION_DISTANCE_CM;
+    personNearby = detected;
+}
+
 void updatePixelBrightness() {
     unsigned long now = millis();
-    if (now - lastPotentiometerRead < POTENTIOMETER_INTERVAL_MS) return;
-    lastPotentiometerRead = now;
+    if (now - lastPotentiometerRead >= POTENTIOMETER_INTERVAL_MS) {
+        lastPotentiometerRead = now;
+        potentiometerBrightness = map(analogRead(POTENTIOMETER_PIN), 0, 1023, 8, 255);
+    }
 
-    uint8_t newBrightness = map(analogRead(POTENTIOMETER_PIN), 0, 1023, 8, 255);
-    if (abs((int)newBrightness - (int)neoPixelBrightness) < 2) return;
-    neoPixelBrightness = newBrightness;
-    // setBrightness rescales the currently displayed frame, including static results.
+    uint8_t targetBrightness = personNearby ? potentiometerBrightness : MIN_PERSON_AWAY_BRIGHTNESS;
+    if (targetBrightness == neoPixelBrightness) return;
+    neoPixelBrightness = targetBrightness;
+    // Rescale the current frame immediately when distance or the knob setting changes.
     pixels.setBrightness(neoPixelBrightness);
     pixels.show();
 }
@@ -245,6 +282,73 @@ void stopMotor() {
     digitalWrite(MOTOR_STBY_PIN, LOW);
 }
 
+// Timer1 gives the servo stable 50 Hz pulses without blocking sensor or mode handling.
+void startLieServoSignal(unsigned int pulseTicks) {
+    uint8_t oldSREG = SREG;
+    cli();
+    lieServoPulseTicks = pulseTicks;
+    pinMode(SERVO_PIN, OUTPUT);
+    digitalWrite(SERVO_PIN, HIGH);
+    lieServoPulseHigh = true;
+    TCCR1A = 0;
+    TCCR1B = 0;
+    TCNT1 = 0;
+    OCR1A = pulseTicks;
+    TIFR1 = _BV(OCF1A);
+    TIMSK1 |= _BV(OCIE1A);
+    TCCR1B = _BV(CS11); // Timer1 prescaler 8.
+    SREG = oldSREG;
+}
+
+void stopLieServoSignal() {
+    uint8_t oldSREG = SREG;
+    cli();
+    TIMSK1 &= ~_BV(OCIE1A);
+    TCCR1B = 0;
+    lieServoPulseHigh = false;
+    pinMode(SERVO_PIN, OUTPUT);
+    digitalWrite(SERVO_PIN, LOW); // Keep the servo signal quiet instead of letting D11 float.
+    SREG = oldSREG;
+}
+
+void setLieServoEnabled(bool enabled) {
+    if (enabled) {
+        lieServoMoveActive = true;
+        lieServoMoveTowardLie = true;
+        lieServoAtLiePosition = false;
+        lieServoMoveStartedAt = millis();
+        startLieServoSignal(LIE_SERVO_PULSE_TICKS);
+    } else {
+        // Always re-command HOME so manual horn movement or a reboot cannot
+        // leave the servo physically at the lie position while software thinks it is home.
+        lieServoMoveActive = true;
+        lieServoMoveTowardLie = false;
+        lieServoAtLiePosition = false;
+        lieServoMoveStartedAt = millis();
+        startLieServoSignal(SERVO_HOME_PULSE_TICKS);
+    }
+}
+
+ISR(TIMER1_COMPA_vect) {
+    if (lieServoPulseHigh) {
+        digitalWrite(SERVO_PIN, LOW);
+        lieServoPulseHigh = false;
+        OCR1A += SERVO_FRAME_TICKS - lieServoPulseTicks;
+    } else {
+        digitalWrite(SERVO_PIN, HIGH);
+        lieServoPulseHigh = true;
+        OCR1A += lieServoPulseTicks;
+    }
+}
+
+void updateLieServoOneShot() {
+    if (lieServoMoveActive && millis() - lieServoMoveStartedAt >= SERVO_MOVE_TIME_MS) {
+        lieServoAtLiePosition = lieServoMoveTowardLie;
+        lieServoMoveActive = false;
+        if (SERVO_RELEASE_AFTER_MOVE) stopLieServoSignal();
+    }
+}
+
 void silenceBuzzer() {
     noTone(BUZZER_PIN);
     // Hi-Z prevents an inverted/active-low buzzer module from chirping at idle.
@@ -265,6 +369,7 @@ void startMotor() {
 
 void startFortune() {
     if (ballMode == POWER_OFF_MODE || ballMode == FORTUNE_SPINNING) return;
+    setLieServoEnabled(false);
     lieTestActive = false;
     stopMotor();
     silenceBuzzer();
@@ -284,6 +389,7 @@ void selectPlaceholderMode(BallMode mode, const char *name);
 
 void startAdvice() {
     if (ballMode != ADVICE_MODE) return;
+    setLieServoEnabled(false);
     lieTestActive = false;
     stopMotor();
     silenceBuzzer();
@@ -313,6 +419,7 @@ void selectAdviceMode() {
 }
 
 void activateHome() {
+    setLieServoEnabled(false);
     lieTestActive = false;
     ballMode = HOME_MODE;
     lastBreathTime = millis() - BREATH_INTERVAL;
@@ -325,6 +432,7 @@ void activateHome() {
 }
 
 void powerOff() {
+    setLieServoEnabled(false);
     lieTestActive = false;
     ballMode = POWER_OFF_MODE;
     stopMotor();
@@ -337,6 +445,7 @@ void powerOff() {
 
 void returnHome() {
     if (ballMode == POWER_OFF_MODE) return;
+    setLieServoEnabled(false);
     lieTestActive = false;
     bool changed = ballMode != HOME_MODE;
     ballMode = HOME_MODE;
@@ -351,6 +460,7 @@ void returnHome() {
 void selectPlaceholderMode(BallMode mode, const char *name) {
     if (ballMode == POWER_OFF_MODE || ballMode == mode) return;
     lieTestActive = false;
+    setLieServoEnabled(mode == LIE_MODE);
     ballMode = mode;
     stopMotor();
     silenceBuzzer();
@@ -734,7 +844,10 @@ void setup() {
     pinMode(MOTOR_AIN1_PIN, OUTPUT);
     pinMode(MOTOR_AIN2_PIN, OUTPUT);
     pinMode(MOTOR_STBY_PIN, OUTPUT);
+    pinMode(TRIG_PIN, OUTPUT);
+    pinMode(ECHO_PIN, INPUT);
     pinMode(POTENTIOMETER_PIN, INPUT);
+    digitalWrite(TRIG_PIN, LOW);
     silenceBuzzer();
     stopMotor();
 
@@ -746,7 +859,7 @@ void setup() {
 
     // Initialize NeoPixel
     pixels.begin();
-    neoPixelBrightness = map(analogRead(POTENTIOMETER_PIN), 0, 1023, 8, 255);
+    potentiometerBrightness = map(analogRead(POTENTIOMETER_PIN), 0, 1023, 8, 255);
     pixels.setBrightness(neoPixelBrightness);
     pixels.clear();
     pixels.show();
@@ -766,6 +879,7 @@ void setup() {
     }
     lastLieReading = stableLieState = digitalRead(SWITCH_LIE_PIN);
     lastAdviceReading = stableAdviceState = digitalRead(SWITCH_ADVICE_PIN);
+
 }
 
 // ========================================
@@ -776,6 +890,7 @@ void loop() {
 
     handleSerialCommands();
     updateSwitches();
+    updateLieServoOneShot();
     updateFortune();
     updateAdvice();
     updateBuzzer();
@@ -793,7 +908,8 @@ void loop() {
     updateLieTest();
     updateLieAnimation();
 
-    // The A1 potentiometer controls brightness in every mode, including static results.
+    // The HC-SR04 gates the A1 brightness setting in every active mode.
+    updateUltrasonicPresence();
     updatePixelBrightness();
 
     // 3. Read light sensor
