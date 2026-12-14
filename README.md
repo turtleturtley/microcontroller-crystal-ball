@@ -1,3 +1,7 @@
+ <p align="center">
+  <img src="UI.png" width="750" alt="Crystal Ball UI">
+</p>
+
 # 🔮 Crystal Ball - Arduino Interactive System
 
 ## 1. 프로젝트 소개
@@ -92,6 +96,7 @@ mc2026/
 │   ├── fortunes.json
 │   ├── protocol.py
 │   └── requirements.txt
+├── UI.png
 ├── README.md
 └── .gitignore
 ```
@@ -150,54 +155,4 @@ Arduino UNO가 USB로 연결되어 있는지 확인하고, PC 프로그램에서
 | 명령 | 기능 |
 |---|---|
 | `CMD,FORTUNE` | 운세 실행 |
-| `CMD,LIE` | 거짓말 탐지 모드 |
-| `CMD,ADVICE` | 해결사 모드 |
-| `CMD,HOME` | HOME 복귀 |
-| `CMD,STATE` | 현재 상태 요청 |
-
-### Arduino → PC 응답
-
-| 응답 | 기능 |
-|---|---|
-| `READY,OFF` | Arduino 초기화 완료 |
-| `HOME,temp,humidity,light` | 센서 데이터 전송 |
-| `MODE,HOME` | HOME 모드 진입 |
-| `FORTUNE,START` | 운세 실행 시작 |
-| `FORTUNE,DONE` | 운세 실행 완료 |
-| `LIE,MEASURING` | 거짓말 탐지 측정 시작 |
-| `LIE,RESULT,TRUTH` | 참 판정 |
-| `LIE,RESULT,LIAR` | 거짓 판정 |
-| `ADVICE,START` | 해결사 실행 시작 |
-| `ADVICE,DONE` | 해결사 실행 완료 |
-| `ERROR,DHT` | DHT 센서 오류 |
-
-## 8. 사용 방법
-
-1. Arduino UNO와 외부 전원을 연결합니다.
-2. Arduino 펌웨어를 업로드합니다.
-3. PC에서 Python 프로그램을 실행합니다.
-4. 설정에서 Serial Port를 선택하여 Arduino와 연결합니다.
-5. HOME 화면에서 온도, 습도를 확인합니다.
-6. 운세, 거짓말 탐지, 해결사 버튼을 눌러 각 기능을 실행합니다.
-7. HOME 버튼을 짧게 눌러 기본 화면으로 돌아갑니다.
-8. HOME 버튼을 길게 눌러 전원을 ON/OFF 합니다.
-
-## 9. 문제 해결
-
-| 문제 | 해결 방법 |
-|---|---|
-| PC와 Arduino 연결 실패 | USB 연결 및 Serial Port 확인 |
-| 센서 데이터 미표시 | 센서 전원 및 배선 확인 |
-| NeoPixel 오작동 | 외부 5V 전원과 공통 GND 확인 |
-| DC 모터 미작동 | TB6612FNG 전원 및 STBY 연결 확인 |
-| 서보모터 미작동 | 외부 전원과 신호선 연결 확인 |
-| Python 모듈 오류 | `pip install -r requirements.txt` 재실행 |
-
-## 10. 개발 정보
-
-- 프로젝트명: Crystal Ball
-- MCU: Arduino UNO
-- PC Interface: Python / PySide6
-- Communication: UART Serial
-- Development Environment: PlatformIO / Visual Studio Code
-
+| `CMD,LIE` | 거짓말
