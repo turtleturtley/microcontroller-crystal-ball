@@ -103,7 +103,7 @@ unsigned long lastSendTime = 0;
 unsigned long lastBreathTime = 0;
 
 // Mode and debounced switch state. All interaction is polled; no ISR is used.
-enum BallMode { POWER_OFF_MODE, HOME_MODE, FORTUNE_SPINNING, FORTUNE_RESULT, LIE_MODE, LIE_RESULT_TRUTH, LIE_RESULT_LIAR, ADVICE_MODE };
+enum BallMode { POWER_OFF_MODE, HOME_MODE, FORTUNE_SPINNING, FORTUNE_RESULT, LIE_MODE, LIE_RESULT_TRUTH, LIE_RESULT_LIAR, ADVICE_MODE, ADVICE_SPINNING, ADVICE_RESULT };
 BallMode ballMode = POWER_OFF_MODE;
 bool lastFortuneReading = HIGH;
 bool lastHomeReading = HIGH;
@@ -149,6 +149,32 @@ const float LIE_TEMP_DELTA_THRESHOLD = 0.2f;
 const float LIE_HUMIDITY_DELTA_THRESHOLD = 1.0f;
 
 const int MOTOR_SPEED = 190;
+uint8_t neoPixelBrightness = 255;
+unsigned long lastPotentiometerRead = 0;
+const unsigned long POTENTIOMETER_INTERVAL_MS = 50;
+
+void beginPixelFrame() {
+    // Normalize the previous frame before drawing fresh, unscaled color values.
+    pixels.setBrightness(255);
+}
+
+void showPixelFrame() {
+    pixels.setBrightness(neoPixelBrightness);
+    pixels.show();
+}
+
+void updatePixelBrightness() {
+    unsigned long now = millis();
+    if (now - lastPotentiometerRead < POTENTIOMETER_INTERVAL_MS) return;
+    lastPotentiometerRead = now;
+
+    uint8_t newBrightness = map(analogRead(POTENTIOMETER_PIN), 0, 1023, 8, 255);
+    if (abs((int)newBrightness - (int)neoPixelBrightness) < 2) return;
+    neoPixelBrightness = newBrightness;
+    // setBrightness rescales the currently displayed frame, including static results.
+    pixels.setBrightness(neoPixelBrightness);
+    pixels.show();
+}
 
 // ========================================
 // 7. NEO PIXEL BREATHING EFFECT
@@ -158,6 +184,7 @@ void updateBreathingEffect() {
 
     // Lie results and all animated effects own the pixels while active.
     if (ballMode == POWER_OFF_MODE || ballMode == FORTUNE_SPINNING || ballMode == FORTUNE_RESULT ||
+        ballMode == ADVICE_SPINNING || ballMode == ADVICE_RESULT ||
         ballMode == LIE_RESULT_TRUTH || ballMode == LIE_RESULT_LIAR || lieTestActive) return;
 
     unsigned long currentTime = millis();
@@ -187,14 +214,15 @@ void updateBreathingEffect() {
             * (BREATH_PERIOD - phase) / halfPeriod;
     }
 
-    // HOME/default modes breathe purple; Lie mode breathes yellow.
-    int baseRed = ballMode == LIE_MODE ? 255 : PURPLE_RED;
-    int baseGreen = ballMode == LIE_MODE ? 170 : 0;
-    int baseBlue = ballMode == LIE_MODE ? 0 : PURPLE_BLUE;
+    // HOME breathes purple, Lie mode yellow, and Advice mode sky blue.
+    int baseRed = ballMode == LIE_MODE ? 255 : (ballMode == ADVICE_MODE ? 0 : PURPLE_RED);
+    int baseGreen = ballMode == LIE_MODE ? 170 : (ballMode == ADVICE_MODE ? 190 : 0);
+    int baseBlue = ballMode == LIE_MODE ? 0 : (ballMode == ADVICE_MODE ? 255 : PURPLE_BLUE);
     int red = baseRed * brightness / 255;
     int green = baseGreen * brightness / 255;
     int blue = baseBlue * brightness / 255;
 
+    beginPixelFrame();
     for (int i = 0; i < NUM_PIXELS; i++) {
 
         pixels.setPixelColor(
@@ -203,12 +231,13 @@ void updateBreathingEffect() {
         );
     }
 
-    pixels.show();
+    showPixelFrame();
 }
 
 void setAllPixels(uint8_t red, uint8_t green, uint8_t blue) {
+    beginPixelFrame();
     for (int i = 0; i < NUM_PIXELS; i++) pixels.setPixelColor(i, pixels.Color(red, green, blue, 0));
-    pixels.show();
+    showPixelFrame();
 }
 
 void stopMotor() {
@@ -243,11 +272,44 @@ void startFortune() {
     spinPosition = 0;
     spinStepCount = 0;
     lastSpinStep = millis();
+    beginPixelFrame();
     pixels.clear();
     pixels.setPixelColor(spinPosition, pixels.Color(180, 70, 255, 0));
-    pixels.show();
+    showPixelFrame();
     startMotor();
     Serial.println("FORTUNE,START");
+}
+
+void selectPlaceholderMode(BallMode mode, const char *name);
+
+void startAdvice() {
+    if (ballMode != ADVICE_MODE) return;
+    lieTestActive = false;
+    stopMotor();
+    silenceBuzzer();
+    ballMode = ADVICE_SPINNING;
+    spinPosition = 0;
+    spinStepCount = 0;
+    lastSpinStep = millis();
+    beginPixelFrame();
+    pixels.clear();
+    pixels.setPixelColor(spinPosition, pixels.Color(0, 190, 255, 0));
+    showPixelFrame();
+    startMotor();
+    Serial.println("ADVICE,START");
+}
+
+void selectAdviceMode() {
+    if (ballMode == POWER_OFF_MODE) return;
+    if (ballMode == ADVICE_MODE) {
+        startAdvice();
+        return;
+    }
+    if (ballMode == ADVICE_RESULT) {
+        selectPlaceholderMode(ADVICE_MODE, "ADVICE");
+        return;
+    }
+    selectPlaceholderMode(ADVICE_MODE, "ADVICE");
 }
 
 void activateHome() {
@@ -256,8 +318,9 @@ void activateHome() {
     lastBreathTime = millis() - BREATH_INTERVAL;
     stopMotor();
     silenceBuzzer();
+    beginPixelFrame();
     pixels.clear();
-    pixels.show();
+    showPixelFrame();
     Serial.println("MODE,HOME");
 }
 
@@ -266,8 +329,9 @@ void powerOff() {
     ballMode = POWER_OFF_MODE;
     stopMotor();
     silenceBuzzer();
+    beginPixelFrame();
     pixels.clear();
-    pixels.show();
+    showPixelFrame();
     Serial.println("MODE,OFF");
 }
 
@@ -278,8 +342,9 @@ void returnHome() {
     ballMode = HOME_MODE;
     stopMotor();
     silenceBuzzer();
+    beginPixelFrame();
     pixels.clear();
-    pixels.show();
+    showPixelFrame();
     if (changed) Serial.println("MODE,HOME");
 }
 
@@ -289,8 +354,9 @@ void selectPlaceholderMode(BallMode mode, const char *name) {
     ballMode = mode;
     stopMotor();
     silenceBuzzer();
+    beginPixelFrame();
     pixels.clear();
-    pixels.show();
+    showPixelFrame();
     Serial.print("MODE,");
     Serial.println(name);
 }
@@ -315,11 +381,13 @@ void startLieTest() {
     lieDrumBeatIndex = 0;
     lieTestActive = true;
     silenceBuzzer();
+    startMotor();
     Serial.println("LIE,MEASURING");
 }
 
 void finishLieTest() {
     lieTestActive = false;
+    stopMotor();
     silenceBuzzer();
     if (lieSampleCount == 0) {
         ballMode = LIE_MODE;
@@ -379,10 +447,11 @@ void updateLieAnimation() {
     unsigned long now = millis();
     if (now - lieLastPixelStep < LIE_PIXEL_STEP_MS) return;
     lieLastPixelStep = now;
+    beginPixelFrame();
     pixels.clear();
     liePixelPosition = (liePixelPosition + 1) % NUM_PIXELS;
     pixels.setPixelColor(liePixelPosition, pixels.Color(255, 170, 0, 0));
-    pixels.show();
+    showPixelFrame();
 }
 
 void finishFortune() {
@@ -395,6 +464,16 @@ void finishFortune() {
     Serial.println("FORTUNE,DONE");
 }
 
+void finishAdvice() {
+    ballMode = ADVICE_RESULT;
+    stopMotor();
+    setAllPixels(0, 190, 255);
+    buzzerStep = 0;
+    lastBuzzerStep = millis();
+    playBuzzerTone(659, 110);
+    Serial.println("ADVICE,DONE");
+}
+
 void updateFortune() {
     if (ballMode != FORTUNE_SPINNING) return;
     unsigned long now = millis();
@@ -405,10 +484,28 @@ void updateFortune() {
         finishFortune();
         return;
     }
+    beginPixelFrame();
     pixels.clear();
     spinPosition = spinStepCount % NUM_PIXELS;
     pixels.setPixelColor(spinPosition, pixels.Color(180, 70, 255, 0));
-    pixels.show();
+    showPixelFrame();
+}
+
+void updateAdvice() {
+    if (ballMode != ADVICE_SPINNING) return;
+    unsigned long now = millis();
+    if (now - lastSpinStep < SPIN_STEP_MS) return;
+    lastSpinStep = now;
+    spinStepCount++;
+    if (spinStepCount >= NUM_PIXELS * 2) {
+        finishAdvice();
+        return;
+    }
+    beginPixelFrame();
+    pixels.clear();
+    spinPosition = spinStepCount % NUM_PIXELS;
+    pixels.setPixelColor(spinPosition, pixels.Color(0, 190, 255, 0));
+    showPixelFrame();
 }
 
 void updateBuzzer() {
@@ -418,6 +515,10 @@ void updateBuzzer() {
     static const unsigned int truthNotes[] = {1319, 1760};
     static const unsigned int truthDurations[] = {110, 300};
     static const unsigned int truthGaps[] = {30, 0};
+    // Gentle rising C-major arpeggio for the advice result.
+    static const unsigned int adviceNotes[] = {659, 784, 1047};
+    static const unsigned int adviceDurations[] = {110, 130, 260};
+    static const unsigned int adviceGaps[] = {45, 40, 0};
     // A short stepped-down then rising siren: "애앵~".
     static const unsigned int liarNotes[] = {1100, 1000, 900, 800, 700, 650, 700, 800, 900};
     static const unsigned int liarDurations[] = {90, 90, 90, 100, 120, 180, 140, 140, 240};
@@ -433,6 +534,8 @@ void updateBuzzer() {
         notes = truthNotes; durations = truthDurations; gaps = truthGaps; noteCount = 2;
     } else if (ballMode == LIE_RESULT_LIAR) {
         notes = liarNotes; durations = liarDurations; gaps = liarGaps; noteCount = 9;
+    } else if (ballMode == ADVICE_RESULT) {
+        notes = adviceNotes; durations = adviceDurations; gaps = adviceGaps; noteCount = 3;
     } else {
         return;
     }
@@ -461,7 +564,7 @@ void handleSerialCommands() {
                 if (ballMode == LIE_MODE) startLieTest();
                 else selectPlaceholderMode(LIE_MODE, "LIE");
             }
-            else if (strcmp(serialCommandBuffer, "CMD,ADVICE") == 0) selectPlaceholderMode(ADVICE_MODE, "ADVICE");
+            else if (strcmp(serialCommandBuffer, "CMD,ADVICE") == 0) selectAdviceMode();
             else if (strcmp(serialCommandBuffer, "CMD,STATE") == 0) {
                 if (ballMode == POWER_OFF_MODE) Serial.println("STATE,OFF");
                 else if (ballMode == HOME_MODE) Serial.println("STATE,HOME");
@@ -471,6 +574,9 @@ void handleSerialCommands() {
                 else if (ballMode == LIE_MODE) Serial.println("STATE,LIE");
                 else if (ballMode == LIE_RESULT_TRUTH) Serial.println("STATE,LIE,TRUTH");
                 else if (ballMode == LIE_RESULT_LIAR) Serial.println("STATE,LIE,LIAR");
+                else if (ballMode == ADVICE_SPINNING) Serial.println("STATE,ADVICE,SPINNING");
+                else if (ballMode == ADVICE_RESULT) Serial.println("STATE,ADVICE,RESULT");
+                else if (ballMode == ADVICE_MODE) Serial.println("STATE,ADVICE");
                 else Serial.println("STATE,ADVICE");
             }
             serialCommandLength = 0;
@@ -505,7 +611,7 @@ void updateSwitches() {
     if (reading != lastAdviceReading) { lastAdviceChange = now; lastAdviceReading = reading; }
     if (now - lastAdviceChange >= SWITCH_DEBOUNCE_MS && reading != stableAdviceState) {
         stableAdviceState = reading;
-        if (stableAdviceState == LOW) selectPlaceholderMode(ADVICE_MODE, "ADVICE");
+        if (stableAdviceState == LOW) selectAdviceMode();
     }
 
     reading = digitalRead(SWITCH_HOME_PIN);
@@ -628,6 +734,7 @@ void setup() {
     pinMode(MOTOR_AIN1_PIN, OUTPUT);
     pinMode(MOTOR_AIN2_PIN, OUTPUT);
     pinMode(MOTOR_STBY_PIN, OUTPUT);
+    pinMode(POTENTIOMETER_PIN, INPUT);
     silenceBuzzer();
     stopMotor();
 
@@ -639,6 +746,8 @@ void setup() {
 
     // Initialize NeoPixel
     pixels.begin();
+    neoPixelBrightness = map(analogRead(POTENTIOMETER_PIN), 0, 1023, 8, 255);
+    pixels.setBrightness(neoPixelBrightness);
     pixels.clear();
     pixels.show();
 
@@ -668,10 +777,11 @@ void loop() {
     handleSerialCommands();
     updateSwitches();
     updateFortune();
+    updateAdvice();
     updateBuzzer();
 
     // Only the intended Fortune/Lie cues may sound; all waiting modes stay silent.
-    bool buzzerEffectActive = ballMode == FORTUNE_RESULT || lieTestActive ||
+    bool buzzerEffectActive = ballMode == FORTUNE_RESULT || ballMode == ADVICE_RESULT || lieTestActive ||
                               ballMode == LIE_RESULT_TRUTH || ballMode == LIE_RESULT_LIAR;
     if (!buzzerEffectActive) silenceBuzzer();
 
@@ -682,6 +792,9 @@ void loop() {
     readDHTSensor();
     updateLieTest();
     updateLieAnimation();
+
+    // The A1 potentiometer controls brightness in every mode, including static results.
+    updatePixelBrightness();
 
     // 3. Read light sensor
     readLightSensor();

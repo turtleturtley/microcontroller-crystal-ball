@@ -23,6 +23,9 @@ class DeviceEvent(Enum):
     LIE_LIAR = "LIE_LIAR"
     LIE_SENSOR_ERROR = "LIE_SENSOR_ERROR"
     ADVICE = "ADVICE"
+    ADVICE_SPINNING = "ADVICE_SPINNING"
+    ADVICE_DONE = "ADVICE_DONE"
+    ADVICE_RESULT = "ADVICE_RESULT"
 
 
 def parse_device_event(line: str) -> DeviceEvent | None:
@@ -51,6 +54,12 @@ def parse_device_event(line: str) -> DeviceEvent | None:
         return DeviceEvent.LIE_SENSOR_ERROR
     if fields in (["MODE", "ADVICE"], ["STATE", "ADVICE"]):
         return DeviceEvent.ADVICE
+    if fields in (["ADVICE", "START"], ["STATE", "ADVICE", "SPINNING"]):
+        return DeviceEvent.ADVICE_SPINNING
+    if fields == ["ADVICE", "DONE"]:
+        return DeviceEvent.ADVICE_DONE
+    if fields == ["STATE", "ADVICE", "RESULT"]:
+        return DeviceEvent.ADVICE_RESULT
     return None
 
 

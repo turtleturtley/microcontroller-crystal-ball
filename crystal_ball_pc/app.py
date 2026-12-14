@@ -26,6 +26,9 @@ BAUD_RATES = (9600, 19200, 38400, 57600, 115200)
 FORTUNE_FILE = Path(__file__).with_name("fortunes.json")
 with FORTUNE_FILE.open(encoding="utf-8") as fortune_file:
     LOCAL_FORTUNES = tuple(json.load(fortune_file))
+ADVICE_FILE = Path(__file__).with_name("advice.json")
+with ADVICE_FILE.open(encoding="utf-8") as advice_file:
+    LOCAL_ADVICE = tuple(json.load(advice_file))
 
 
 class SerialReader(QThread):
@@ -254,6 +257,7 @@ class CrystalBallWindow(QMainWindow):
         self.last_reading = None
         self.mode_buttons: list[QPushButton] = []
         self._fortune_result: str | None = None
+        self._advice_result: str | None = None
         self._lie_diagnostics = ""
         self._build_ui()
         self._refresh_ports()
@@ -431,7 +435,11 @@ class CrystalBallWindow(QMainWindow):
         elif event is DeviceEvent.LIE_SENSOR_ERROR:
             self._show_lie_sensor_error()
         elif event is DeviceEvent.ADVICE:
-            self._show_other_mode("결정사")
+            self._show_advice_ready()
+        elif event is DeviceEvent.ADVICE_SPINNING:
+            self._show_advice_spinning()
+        elif event in (DeviceEvent.ADVICE_DONE, DeviceEvent.ADVICE_RESULT):
+            self._show_advice_result()
         reading = parse_home_line(line)
         if reading is None:
             return
@@ -479,6 +487,7 @@ class CrystalBallWindow(QMainWindow):
 
     def _show_other_mode(self, mode: str):
         self._fortune_result = None
+        self._advice_result = None
         self.fortune_panel.clear()
         self.fortune_panel.hide()
         self.message_label.setText(f"{mode} 모드 선택됨 · 콘텐츠는 다음 단계에서 연결할 수 있어요.")
@@ -508,6 +517,7 @@ class CrystalBallWindow(QMainWindow):
 
     def _show_fortune_spinning(self):
         self._fortune_result = None
+        self._advice_result = None
         self.fortune_panel.clear()
         self.fortune_panel.hide()
         self.message_label.setText("운세를 확인하고 있어요… 결과가 나올 때까지 잠시 기다려 주세요.")
@@ -521,9 +531,32 @@ class CrystalBallWindow(QMainWindow):
 
     def _show_home(self):
         self._fortune_result = None
+        self._advice_result = None
         self.fortune_panel.clear()
         self.fortune_panel.hide()
         self.message_label.setText("HOME 모드로 돌아왔습니다.")
+
+    def _show_advice_ready(self):
+        self._fortune_result = None
+        self._advice_result = None
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("고민을 말해보세요. 준비가 되면 해결사 버튼을 한 번 더 눌러주세요.")
+
+    def _show_advice_spinning(self):
+        self._advice_result = None
+        self.fortune_panel.clear()
+        self.fortune_panel.hide()
+        self.message_label.setText("고민을 함께 살펴보고 있어요… 잠시만 기다려 주세요.")
+
+    def _show_advice_result(self):
+        if self._advice_result is None:
+            self._advice_result = random.choice(LOCAL_ADVICE)
+        self.fortune_panel.setText(
+            f"해결사 제안\n{self._advice_result}\n\n※ 미리 준비한 조언 중 하나를 무작위로 고른 결과입니다."
+        )
+        self.fortune_panel.show()
+        self.message_label.setText("오늘의 제안이 도착했습니다 ✨")
 
     def _update_clock(self):
         self.clock_label.setText(datetime.now().strftime("%H:%M:%S"))
